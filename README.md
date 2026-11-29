@@ -55,19 +55,13 @@ On fading/weaker HF paths, use ROBUST modes. For very weak signals or as a backu
 
 ## Installation
 
-
-
-Want to try out a demo of modem73 directly from your browser? Try it out here:
-https://rfnexus.github.io/modem73-wasm-demo/
-Hit "Start microphone" to begin decoding
-
-
 ### Windows?
 Windows port: https://github.com/RFnexus/modem73-win | Releases: https://github.com/RFnexus/modem73-win/releases/
 
 
-
 ### Android
+<img width="640" height="376" alt="image" src="https://github.com/user-attachments/assets/283d4681-b545-466a-b47a-41e3bec04a1d" />
+
 https://github.com/RFnexus/modem73-android
 
 
