@@ -587,6 +587,10 @@ private:
         ma_device_config config = ma_device_config_init(ma_device_type_playback);
         config.playback.format = ma_format_f32;
         config.playback.channels = 1;
+#ifdef __ANDROID__
+        config.playback.format = ma_format_s16;
+        config.playback.channels = 2;
+#endif
         config.sampleRate = sample_rate_;
         config.dataCallback = playback_callback;
         config.notificationCallback = notification_callback;
@@ -639,7 +643,10 @@ private:
         }
 
         playback_open_.store(true, std::memory_order_release);
-        log_msg(std::string("Playback: ") + one_line(dev->playback.name));
+        log_msg(std::string("Playback: ") + one_line(dev->playback.name) +
+                " (device " + std::to_string(dev->playback.internalSampleRate) + " Hz, " +
+                std::to_string(dev->playback.internalChannels) + " ch, " +
+                ma_get_format_name(dev->playback.internalFormat) + ")");
         return true;
     }
 
@@ -868,13 +875,37 @@ private:
     static void playback_callback(ma_device* device, void* output, const void* input, ma_uint32 frame_count) {
         (void)input;
         MiniAudio* self = static_cast<MiniAudio*>(device->pUserData);
-        float* out = static_cast<float*>(output);
+        ma_uint32 channels = device->playback.channels;
+        bool s16 = device->playback.format == ma_format_s16;
 
         if (device != self->playback_device_.load(std::memory_order_acquire)) {
-            for (ma_uint32 i = 0; i < frame_count; i++) out[i] = 0.0f;
+            std::memset(output, 0, (size_t)frame_count * channels *
+                                       (s16 ? sizeof(int16_t) : sizeof(float)));
             return;
         }
-        self->pull_playback(out, (int)frame_count);
+        if (!s16 && channels == 1) {
+            self->pull_playback(static_cast<float*>(output), (int)frame_count);
+            return;
+        }
+        float mono[512];
+        ma_uint32 done = 0;
+        while (done < frame_count) {
+            int n = (int)std::min<ma_uint32>(frame_count - done, 512);
+            self->pull_playback(mono, n);
+            for (int i = 0; i < n; i++) {
+                size_t at = (size_t)(done + i) * channels;
+                if (s16) {
+                    float v = std::max(-1.0f, std::min(1.0f, mono[i]));
+                    int16_t q = (int16_t)std::lrintf(v * 32767.0f);
+                    for (ma_uint32 c = 0; c < channels; c++)
+                        static_cast<int16_t*>(output)[at + c] = q;
+                } else {
+                    for (ma_uint32 c = 0; c < channels; c++)
+                        static_cast<float*>(output)[at + c] = mono[i];
+                }
+            }
+            done += (ma_uint32)n;
+        }
     }
 
     static void capture_callback(ma_device* device, void* output, const void* input, ma_uint32 frame_count) {

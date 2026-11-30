@@ -43,6 +43,24 @@
 #ifndef OFDM_TIMING_TRACK
 #define OFDM_TIMING_TRACK 0
 #endif
+// Per-tone noise weighting: soft bits of a tone count less where the known
+// symbols show more than twice the median noise around it, as under a
+// carrier or other interference in part of the band
+// set to 0 to disable
+#ifndef TONE_NOISE_WEIGHT
+#define TONE_NOISE_WEIGHT 1
+#endif
+// Sample clock tracking: every symbol is resampled by the clock offset the
+// preamble measures and the seed tones then track. Off when the
+// OFDM_TIMING_TRACK hook is in use, as both move the symbol windows
+// set to 0 to disable
+#ifndef OFDM_SFO_TRACK
+#if OFDM_TIMING_TRACK
+#define OFDM_SFO_TRACK 0
+#else
+#define OFDM_SFO_TRACK 1
+#endif
+#endif
 #ifndef PILOT_QUALITY_GATE
 #define PILOT_QUALITY_GATE 0.35
 #endif
@@ -805,6 +823,20 @@ private:
     std::vector<cmplx> frame_raw_;
     int frame_sym_start_[symbols_max];
     int frame_symbol_pos_ = 0;
+    value frame_cfo_rad_ = 0;
+    // where the symbol to process starts in frame_raw_, on the grid of whole symbols after the sync
+    int win_at_ = 0;
+    // sample clock tracking: received samples per sent sample, and how far it moved the windows off that grid
+    double step_ = 1;
+    double track_off_ = 0;
+    // slope over the tones and common part of the seed tone phases since the last window
+    value drift_rad_ = 0;
+    value phase_rad_ = 0;
+    // what the last resync turned the channel estimate by, per tone and common
+    value rot_slope_ = 0;
+    value rot_const_ = 0;
+    // noise power of each tone before equalization, from known symbols only
+    value tone_noise_[tone_count] = {};
     bool replaying_ = false;
     value forced_alpha_ = 0;
 
@@ -856,6 +888,108 @@ private:
         return 0;
     }
     
+    // cubic Lagrange interpolation, plenty for the oversampled signal.
+    // Indexes past either end repeat the edge sample
+    static cmplx interpolate(const cmplx* s, int n, double x) {
+        double whole = std::floor(x);
+        int k = (int)whole;
+        value t = value(x - whole);
+        auto at = [s, n](int i) { return s[i < 0 ? 0 : i >= n ? n - 1 : i]; };
+        value a = t + 1, b = t, c = t - 1, d = t - 2;
+        return (-b * c * d / value(6)) * at(k - 1) + (a * c * d / value(2)) * at(k)
+             + (-a * b * d / value(2)) * at(k + 1) + (a * b * c / value(6)) * at(k + 2);
+    }
+
+    // Loads tdom with the symbol that starts at start in frame_raw_, mixed
+    // down by osc. With a clock offset it is resampled around its middle,
+    // where the sync symbols measure the timing
+    void read_window(double start) {
+        const cmplx* s = frame_raw_.data();
+        int n = (int)frame_raw_.size();
+        double whole = std::floor(start);
+        if (step_ == 1.0 && start == whole && whole >= 0 && whole + symbol_len <= n) {
+            int at = (int)whole;
+            for (int i = 0; i < symbol_len; ++i)
+                tdom[i] = s[at + i] * osc();
+            return;
+        }
+        if (n <= 0) {
+            for (int i = 0; i < symbol_len; ++i)
+                tdom[i] = cmplx(0, 0) * osc();
+            return;
+        }
+        double middle = start + symbol_len / 2;
+        for (int i = 0; i < symbol_len; ++i)
+            tdom[i] = interpolate(s, n, middle + (i - symbol_len / 2) * step_) * osc();
+    }
+
+    // cfo_rad is the center of the signal in radians per received sample,
+    // carrier included, as the correlator measures it. A resampled window
+    // advances step_ received samples per sample it hands to the FFT
+    void tune_osc() {
+        osc.omega(value(-cfo_rad * step_));
+    }
+
+    void sfo_restart() {
+        track_off_ = 0;
+        drift_rad_ = 0;
+        phase_rad_ = 0;
+        rot_slope_ = 0;
+        rot_const_ = 0;
+    }
+
+    // Predicts where the next window starts from the clock offset, corrects
+    // it by how far the timing drifted since the last window, as the seed
+    // tones measure it by the slope of their phase, and corrects the offset
+    // by a part of it. The same for what is left of the CFO, which shows as
+    // their common phase
+    void sfo_resync() {
+#if OFDM_SFO_TRACK
+        value drift = -drift_rad_ * value(symbol_len) / Const::TwoPi();
+        drift_rad_ = 0;
+        step_ += 0.25 * drift / extended_len;
+        step_ = std::min(std::max(step_, 0.995), 1.005);
+        cfo_rad += value(0.25) * phase_rad_ / value(extended_len);
+        phase_rad_ = 0;
+        tune_osc();
+        value advance = value(extended_len * (step_ - 1)) + drift;
+        // the window moves by the drift against the tones and against the
+        // oscillator, which follows the clock offset but not the drift
+        rot_slope_ = drift * Const::TwoPi() / value(symbol_len);
+        rot_const_ = drift * cfo_rad;
+        for (int i = 0; i < tone_count; ++i)
+            chan[i] *= DSP::polar<value>(1, (i + tone_off_const) * rot_slope_ + rot_const_);
+#if CHAN_PILOT_HIST
+        for (int i = 0; i < tone_count; ++i)
+            pilot_obs_[i] *= DSP::polar<value>(1, (i + tone_off_const) * rot_slope_ + rot_const_);
+#endif
+        track_off_ += advance;
+#endif
+    }
+
+    // Weight of each tone's soft bits from the noise the known symbols show
+    // around it: 1, or median / noise where that is more than twice the
+    // median. White noise leaves every weight at 1
+    void noise_weights(value* weight) {
+#if TONE_NOISE_WEIGHT
+        value local[tone_count], sorted[tone_count];
+        for (int i = 0; i < tone_count; ++i) {
+            value sum = 0;
+            int count = 0;
+            for (int k = std::max(i - 8, 0); k <= std::min(i + 8, tone_count - 1); ++k, ++count)
+                sum += tone_noise_[k];
+            sorted[i] = local[i] = sum / value(count);
+        }
+        std::nth_element(sorted, sorted + tone_count / 2, sorted + tone_count);
+        value median = sorted[tone_count / 2];
+        for (int i = 0; i < tone_count; ++i)
+            weight[i] = median > 0 && local[i] > 2 * median ? median / local[i] : value(1);
+#else
+        for (int i = 0; i < tone_count; ++i)
+            weight[i] = 1;
+#endif
+    }
+
     void init_mls0_seq() {
         CODE::MLS seq0(mls0_poly, mls0_seed);
         value cur = 0, prv = 0;
@@ -1012,6 +1146,7 @@ private:
 
                 frame_raw_.assign(buf_, buf_ + buffer_len);
                 frame_symbol_pos_ = symbol_pos;
+                frame_cfo_rad_ = cfo_rad;
                 pending_shift_ = 0;
                 osc_lag_ = 0;
                 rescan_budget_ = 8;
@@ -1053,6 +1188,7 @@ private:
             if (samples_needed_ <= 0) {
                 // Process this symbol
                 frame_sym_start_[symbol_index_] = (int)frame_raw_.size() - buffer_len;
+                win_at_ = frame_sym_start_[symbol_index_];
                 if (!process_symbol(symbol_index_)) {
                     // Error, go back to searching
                     ++stats_symbol_errors;
@@ -1080,37 +1216,56 @@ private:
     }
     
     bool process_preamble() {
-        // Process Schmidl-Cox preamble symbols
-        osc.omega(-cfo_rad);
-        
-        // First preamble symbol
-        for (int i = 0; i < symbol_len; ++i)
-            tdom[i] = buf_[i + symbol_pos] * osc();
-        fwd(fdom, tdom);
-        for (int i = 0; i < tone_count; ++i)
-            tone[i] = fdom[bin(i + tone_off_const)];
-        
-        // Second preamble symbol
-        for (int i = 0; i < symbol_len; ++i)
-            tdom[i] = buf_[i + symbol_pos + symbol_len] * osc();
+        // Process Schmidl-Cox preamble symbols. Between the two, the slope of
+        // the phase over the tones is the clock offset (SFO) and its common
+        // part is what the correlator left of the CFO. With clock tracking
+        // they are taken a second time, resampled and with the corrected CFO,
+        // so the interference between the tones that the offset causes does
+        // not stay in the channel estimate.
+        step_ = 1;
+        sfo_restart();
+        double sfo = 0;
+        for (int pass = 0; pass < (OFDM_SFO_TRACK ? 2 : 1); ++pass) {
+            tune_osc();
+
+            // First preamble symbol
+            read_window(symbol_pos);
+            fwd(fdom, tdom);
+            for (int i = 0; i < tone_count; ++i)
+                tone[i] = fdom[bin(i + tone_off_const)];
+
+            // Second preamble symbol
+            read_window(symbol_pos + symbol_len * step_);
+            fwd(fdom, tdom);
+            for (int i = 0; i < tone_count; ++i)
+                chan[i] = fdom[bin(i + tone_off_const)];
+
+            // Estimate SFO
+            for (int i = 0; i < tone_count; ++i) {
+                index[i] = tone_off_const + i;
+                phase[i] = arg(demod_or_erase(chan[i], tone[i]));
+            }
+            tse.compute(index, phase, tone_count);
+            sfo -= tse.slope() / Const::TwoPi();
+#if OFDM_SFO_TRACK
+            step_ = std::min(std::max(1 + sfo, 0.995), 1.005);
+            cfo_rad += tse.yint() / value(symbol_len);
+#endif
+        }
+        tune_osc();
         for (int i = 0; i < guard_len; ++i)
             osc();
-        fwd(fdom, tdom);
-        for (int i = 0; i < tone_count; ++i)
-            chan[i] = fdom[bin(i + tone_off_const)];
-        
-        // Estimate SFO
-        for (int i = 0; i < tone_count; ++i) {
-            index[i] = tone_off_const + i;
-            phase[i] = arg(demod_or_erase(chan[i], tone[i]));
-        }
-        tse.compute(index, phase, tone_count);
-        
-        std::cerr << "Decoder: SFO = " << -1000000 * tse.slope() / Const::TwoPi() << " ppm" << std::endl;
-        
+
+        std::cerr << "Decoder: SFO = " << 1000000 * sfo << " ppm" << std::endl;
+
         // Correct channel estimate
         for (int i = 0; i < tone_count; ++i)
             tone[i] *= DSP::polar<value>(1, tse(i + tone_off_const));
+#if TONE_NOISE_WEIGHT
+        // the noise of each tone from the difference of the two sync symbols, which carries it twice
+        for (int i = 0; i < tone_count; ++i)
+            tone_noise_[i] = norm(chan[i] - tone[i]) / 2;
+#endif
         for (int i = 0; i < tone_count; ++i)
             chan[i] = DSP::lerp(chan[i], tone[i], value(0.5));
         
@@ -1127,8 +1282,7 @@ private:
 #endif
 
         // Process meta symbol (symbol 0)
-        for (int i = 0; i < symbol_len; ++i)
-            tdom[i] = buf_[i + symbol_pos + symbol_len + extended_len] * osc();
+        read_window(symbol_pos + (symbol_len + extended_len) * step_);
         for (int i = 0; i < guard_len; ++i)
             osc();
         fwd(fdom, tdom);
@@ -1172,6 +1326,10 @@ private:
 #if CHAN_PILOT_HIST
         for (int i = 0; i < tone_count; ++i)
             pilot_obs_[i] *= DSP::polar<value>(1, tse(i + tone_off_const));
+#endif
+#if OFDM_SFO_TRACK
+        drift_rad_ += tse.slope();
+        phase_rad_ += tse.yint();
 #endif
 
         if (seed_value) {
@@ -1272,6 +1430,10 @@ private:
         int code_len = (1 << code_order) * (repeat2 ? 2 : 1);
         max_erased_ = (symbol_count * (code_len - data_bits - 32) * 3) / (code_len * 4);
 
+        // the meta symbol was read this far off the grid the data symbols count from
+        track_off_ = (symbol_len + extended_len) * (step_ - 1);
+        sfo_resync();
+
         return true;
     }
     
@@ -1334,7 +1496,10 @@ private:
     }
 
     bool process_symbol(int j) {
-        return process_symbol_body(j, true);
+        bool ok = process_symbol_body(j, true);
+        // also after an erased symbol, which measured nothing but still took its time
+        sfo_resync();
+        return ok;
     }
 
     bool process_symbol_body(int j, bool allow_rescan) {
@@ -1350,7 +1515,7 @@ private:
                 return 0;
             *seq1_ptr = seq_entry;
             k_ = sym_k_start_[j];
-            buf_ = frame_raw_.data() + frame_sym_start_[j] + c;
+            win_at_ = frame_sym_start_[j] + c;
             pending_shift_ += c;
             osc_lag_ += c - extended_len;
             frame_sym_start_[j] += c;
@@ -1369,8 +1534,7 @@ private:
 #endif
         
         // FFT the current symbol
-        for (int i = 0; i < symbol_len; ++i)
-            tdom[i] = buf_[i] * osc();
+        read_window(win_at_ + track_off_);
         for (int i = 0; i < guard_len; ++i)
             osc();
         fwd(fdom, tdom);
@@ -1494,9 +1658,22 @@ private:
         for (int i = 0; i < tone_count; ++i) {
             chan[i] *= DSP::polar<value>(1, tse(i + tone_off_const));
 #if RETRY_TWOSIDED
-            saved_rot_[j * tone_count + i] = tse(i + tone_off_const);
+            // all that turned the estimate since the symbol before, the last resync included
+            saved_rot_[j * tone_count + i] = tse(i + tone_off_const)
+                + (i + tone_off_const) * rot_slope_ + rot_const_;
 #endif
         }
+#if OFDM_SFO_TRACK
+        drift_rad_ += tse.slope();
+        phase_rad_ += tse.yint();
+#endif
+#if TONE_NOISE_WEIGHT
+        // the noise of each tone before equalization, from the seed tones, which take turns over all tones
+        for (int i = seed_off; i < tone_count; i += block_length) {
+            value power = norm(demod[i] - cmplx(1, 0)) * norm(chan[i]);
+            tone_noise_[i] = DSP::lerp(tone_noise_[i], power, value(0.5));
+        }
+#endif
 #if CHAN_PILOT_HIST
         for (int i = 0; i < tone_count; ++i) {
             pilot_obs_[i] *= DSP::polar<value>(1, tse(i + tone_off_const));
@@ -1635,6 +1812,9 @@ private:
                 chan_pwr_mean += norm(chan[i]);
             chan_pwr_mean /= tone_count;
         }
+        // and less still under interference, which the channel power does not show
+        value noise_weight[tone_count];
+        noise_weights(noise_weight);
 
         for (int i = 0; i < tone_count; ++i) {
             if (i % block_length != seed_off) {
@@ -1646,6 +1826,7 @@ private:
                 value prec = precision;
                 if (PER_TONE_PRECISION && chan_pwr_mean > 0)
                     prec = std::min(precision * norm(chan[i]) / chan_pwr_mean, value(1023));
+                prec *= noise_weight[i];
                 demap_soft(perm + k_, demod[i], prec * value(OFDM_LLR_GAIN), bits);
                 k_ += bits;
             }
@@ -1709,6 +1890,9 @@ private:
         std::cerr << "Decoder: retrying decode with two-sided channel estimate" << std::endl;
         std::memcpy(perm, perm_save_, saved_k_ * sizeof(code_type));
         cmplx chan2[tone_count], dem[tone_count];
+        // from the noise estimate as the last symbol left it
+        value noise_weight[tone_count];
+        noise_weights(noise_weight);
         for (int j = 1; j <= symbol_count; ++j) {
             if (erased_[j])
                 continue;
@@ -1764,6 +1948,7 @@ private:
                     value prec = precision;
                     if (PER_TONE_PRECISION && chan_pwr_mean > 0)
                         prec = std::min(precision * norm(chan2[i]) / chan_pwr_mean, value(1023));
+                    prec *= noise_weight[i];
                     demap_soft(perm + l, dem[i], prec * value(OFDM_LLR_GAIN), bits);
                     l += bits;
                 }
@@ -1824,14 +2009,12 @@ private:
         bool ok = false;
 
         symbol_pos = 0;
-        buf_ = frame_raw_.data();
         delete seq1_ptr;
         seq1_ptr = new CODE::MLS(mls1_poly);
         if (first_j == 1 && process_preamble() && oper_mode == mode) {
             bool bad = false;
             for (int j = 1; j <= symbol_count; ++j) {
-                buf_ = frame_raw_.data() + 2 * symbol_len + guard_len
-                     + (size_t)j * extended_len;
+                win_at_ = 2 * symbol_len + guard_len + j * extended_len;
                 if (!process_symbol(j)) { bad = true; break; }
             }
             if (!bad) {
@@ -1844,7 +2027,6 @@ private:
 
         if (!ok) {
             symbol_pos = (int)dist;
-            buf_ = frame_raw_.data();
             delete seq1_ptr;
             seq1_ptr = new CODE::MLS(mls1_poly);
             preamble_primed_ = false;
@@ -1857,6 +2039,13 @@ private:
                 int code_len = (1 << code_order) * (repeat2 ? 2 : 1);
                 max_erased_ = (symbol_count * (code_len - data_bits - 32) * 3) / (code_len * 4);
                 forced_alpha_ = first_j > 1 ? value(LATE_JOIN_ALPHA) : value(1);
+                // the symbols count from the start of the frame again, with the
+                // clock offset and the channel as the postamble measured them.
+                // They lie before it, so the offset puts them this far off that grid
+                sfo_restart();
+#if OFDM_SFO_TRACK
+                track_off_ = (2 * symbol_len + guard_len + first_j * extended_len - dist) * (step_ - 1);
+#endif
                 bool bad = false;
                 for (int j = 1; j <= symbol_count; ++j) {
                     if (j < first_j) {
@@ -1867,8 +2056,7 @@ private:
                         if (!erase_symbol(j, "Missing")) { bad = true; break; }
                         continue;
                     }
-                    buf_ = frame_raw_.data() + 2 * symbol_len + guard_len
-                         + (size_t)j * extended_len;
+                    win_at_ = 2 * symbol_len + guard_len + j * extended_len;
                     if (!process_symbol(j)) { bad = true; break; }
                 }
                 forced_alpha_ = 0;
@@ -1908,14 +2096,14 @@ private:
                 continue;
             forced_alpha_ = a.alpha;
             symbol_pos = frame_symbol_pos_ + a.dt;
-            buf_ = frame_raw_.data();
+            cfo_rad = frame_cfo_rad_;
             delete seq1_ptr;
             seq1_ptr = new CODE::MLS(mls1_poly);
             if (!process_preamble() || symbol_count > last)
                 continue;
             bool bad = false;
             for (int j = 1; j <= symbol_count; ++j) {
-                buf_ = frame_raw_.data() + frame_sym_start_[j] + a.dt;
+                win_at_ = frame_sym_start_[j] + a.dt;
                 if (!process_symbol(j)) { bad = true; break; }
             }
             if (bad)
