@@ -130,11 +130,11 @@ struct ModemConfig {
             char c = *p;
             if (++len > 9)
                 return false;
-            if (c == '/' || c == ' ' ||
+            if (c == '/' || c == '-' || c == ' ' ||
                 (c >= '0' && c <= '9') ||
                 (c >= 'a' && c <= 'z') ||
                 (c >= 'A' && c <= 'Z')) {
-                if (c != ' ')
+                if (c != ' ' && c != '-')
                     nonspace = true;
                 continue;
             }
@@ -151,6 +151,8 @@ struct ModemConfig {
             acc *= 40;
             if (c == '/')
                 acc += 3;
+            else if (c == '-')
+                acc += 1;
             else if (c >= '0' && c <= '9')
                 acc += c - '0' + 4;
             else if (c >= 'a' && c <= 'z')
@@ -1075,7 +1077,7 @@ private:
     
     static void base40_decoder(char* str, int64_t val, int len) {
         for (int i = len - 1; i >= 0; --i, val /= 40)
-            str[i] = "   /0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"[val % 40];
+            str[i] = " - /0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"[val % 40];
     }
     
     int64_t meta_data() {
