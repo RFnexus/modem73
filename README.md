@@ -25,7 +25,9 @@ MODEM73 is an open source software modem that works with any HF, VHF, or UHF rad
   </tr>
 </table>
 
-
+<h1>
+<a href="https://modem73.app/forum">Help & Discussion Forum</a>
+</h1>
 
 SSB, AM, and FM are all supported. It's plug and play compatible with any KISS application and works with rigctl, CM108 sound devices, and serial PTT out of the box.
 
