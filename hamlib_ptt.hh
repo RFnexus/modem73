@@ -4,6 +4,7 @@
 #include <string>
 #include <mutex>
 
+void hamlib_load_backends();
 std::string hamlib_list_models();
 
 class HamlibPTT {

@@ -1607,7 +1607,7 @@ int main(int argc, char** argv) {
                 if ((item = cJSON_GetObjectItemCaseSensitive(params, "callsign")) && cJSON_IsString(item)) {
                     if (!ModemConfig::valid_callsign(item->valuestring)) {
                         ui_log(std::string("(!) Control port: invalid callsign '") +
-                               item->valuestring + "' (A-Z 0-9 / only, 1-9 chars)");
+                               item->valuestring + "' (A-Z 0-9 / - only, 1-9 chars)");
                         return false;
                     }
                     new_config.callsign = item->valuestring;

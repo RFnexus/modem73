@@ -43,10 +43,15 @@ static bool tcp_reachable(const std::string& host, const std::string& port, int 
     return ok;
 }
 
+void hamlib_load_backends() {
+    static std::once_flag once;
+    std::call_once(once, [] { rig_load_all_backends(); });
+}
+
 std::string hamlib_list_models() {
 
     std::string out;
-    rig_load_all_backends();
+    hamlib_load_backends();
     rig_list_foreach([](const struct rig_caps* caps, void* data) -> int {
         auto* s = static_cast<std::string*>(data);
         *s += std::to_string(caps->rig_model) + "|" + (caps->mfg_name ? caps->mfg_name : "") + "|" +
@@ -204,6 +209,15 @@ bool HamlibPTT::open(int model, const std::string& device, int baud, std::string
 
     std::lock_guard<std::mutex> guard(mutex_);
     close_locked();
+    hamlib_load_backends();
+    if (model <= 0) {
+        err = "no rig model selected";
+        return false;
+    }
+    if (!rig_get_caps(model)) {
+        err = "unknown hamlib rig model " + std::to_string(model);
+        return false;
+    }
     fprintf(stderr, "hamlib: init model %d\n", model);
     rig_set_debug(RIG_DEBUG_NONE);
     RIG* rig = rig_init(model);

@@ -279,7 +279,7 @@ public:
 
         if (modem_config_.call_sign < 0) {
             throw std::runtime_error("Invalid callsign '" + config.callsign +
-                                     "' (A-Z 0-9 / only, 1-9 characters)");
+                                     "' (A-Z 0-9 / - only, 1-9 characters)");
         }
         if (modem_config_.oper_mode < 0) {
             throw std::runtime_error("Unsupported OFDM combination: " + config.modulation +
@@ -2584,7 +2584,7 @@ public:
             } else {
                 rejected.push_back("callsign");
                 ui_log("(!) Invalid callsign '" + new_config.callsign +
-                       "' (A-Z 0-9 / only, 1-9 chars), keeping " + config_.callsign);
+                       "' (A-Z 0-9 / - only, 1-9 chars), keeping " + config_.callsign);
             }
         }
         
